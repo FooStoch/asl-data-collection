@@ -24,25 +24,49 @@ function pack(points?: Point[][]): Point[] | null {
 
 function once(target: HTMLMediaElement, event: "loadedmetadata" | "loadeddata" | "seeked") {
   return new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const cleanup = () => {
       target.removeEventListener(event, onSuccess);
       target.removeEventListener("error", onError);
+      if (timer !== undefined) clearTimeout(timer);
     };
     const onSuccess = () => { cleanup(); resolve(); };
     const onError = () => { cleanup(); reject(new Error("Could not read the recorded video.")); };
     target.addEventListener(event, onSuccess, { once: true });
     target.addEventListener("error", onError, { once: true });
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`Timed out waiting for the recorded video (${event}).`));
+    }, 20_000);
   });
 }
 
-async function extractLandmarks(blob: Blob, onProgress: (value: number) => void) {
+function withTimeout<T>(promise: PromiseLike<T>, step: string, milliseconds = 90_000) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise<T>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${step} timed out. Check your internet connection and try again.`)), milliseconds);
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+async function extractLandmarks(
+  blob: Blob,
+  onProgress: (value: number) => void,
+  onStage: (value: string) => void,
+) {
+  onStage("Loading MediaPipe runtime...");
   const { FilesetResolver, HolisticLandmarker } = await import("@mediapipe/tasks-vision");
-  const vision = await FilesetResolver.forVisionTasks(WASM_URL);
-  const landmarker = await HolisticLandmarker.createFromOptions(vision, {
+  const vision = await withTimeout(FilesetResolver.forVisionTasks(WASM_URL), "Loading the MediaPipe WebAssembly files");
+  onStage("Loading the landmark model...");
+  const landmarker = await withTimeout(HolisticLandmarker.createFromOptions(vision, {
     baseOptions: { modelAssetPath: MODEL_URL },
     runningMode: "VIDEO",
     minPoseDetectionConfidence: 0.5,
-  });
+  }), "Loading the MediaPipe landmark model");
 
   const video = document.createElement("video");
   const url = URL.createObjectURL(blob);
@@ -50,6 +74,7 @@ async function extractLandmarks(blob: Blob, onProgress: (value: number) => void)
   video.preload = "auto";
   video.src = url;
   try {
+    onStage("Reading the recorded video...");
     const metadata = once(video, "loadedmetadata");
     video.load();
     await metadata;
@@ -60,6 +85,7 @@ async function extractLandmarks(blob: Blob, onProgress: (value: number) => void)
     const interval = 0.1;
     const count = Math.max(1, Math.ceil(duration / interval));
     const frames: LandmarkFrame[] = [];
+    onStage("Extracting pose and hand landmarks...");
     for (let index = 0; index < count; index += 1) {
       const seconds = Math.min(index * interval, Math.max(0, duration - 0.01));
       if (seconds > 0) {
@@ -67,7 +93,10 @@ async function extractLandmarks(blob: Blob, onProgress: (value: number) => void)
         video.currentTime = seconds;
         await seeked;
       }
-      const result = landmarker.detectForVideo(video, Math.max(1, Math.round(seconds * 1000)));
+      const result = await withTimeout(
+        Promise.resolve().then(() => landmarker.detectForVideo(video, Math.max(1, Math.round(seconds * 1000)))),
+        "MediaPipe frame processing",
+      );
       frames.push({
         timestamp_seconds: Number(seconds.toFixed(3)),
         pose: pack(result.poseLandmarks),
@@ -99,6 +128,7 @@ export function RecordingApp({ sentences }: { sentences: string[] }) {
   const [clipUrl, setClipUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [saveStage, setSaveStage] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const liveVideo = useRef<HTMLVideoElement>(null);
@@ -205,39 +235,59 @@ export function RecordingApp({ sentences }: { sentences: string[] }) {
     const supabase = createClient();
     try {
       setProgress(0);
-      const landmarks = await extractLandmarks(clip, setProgress);
-      const { data: { user }, error: userError } = await supabase.auth.getUser();
+      const landmarks = await extractLandmarks(clip, setProgress, setSaveStage);
+      setSaveStage("Checking your Supabase session...");
+      const { data: { user }, error: userError } = await withTimeout(
+        supabase.auth.getUser(),
+        "Checking the Supabase session",
+        30_000,
+      );
       if (userError || !user) throw new Error("Your sign-in session expired. Please sign in again.");
 
       const id = crypto.randomUUID();
       const extension = clip.type.includes("mp4") ? "mp4" : "webm";
       videoPath = `${user.id}/${id}.${extension}`;
       landmarksPath = `${user.id}/${id}.json`;
-      const videoResult = await supabase.storage.from("ASL videos").upload(videoPath, clip, {
-        contentType: clip.type, upsert: false,
-      });
+      setSaveStage("Uploading video directly to Supabase...");
+      const videoResult = await withTimeout(
+        supabase.storage.from("ASL videos").upload(videoPath, clip, {
+          contentType: clip.type, upsert: false,
+        }),
+        "Uploading the video to Supabase",
+        120_000,
+      );
       if (videoResult.error) throw new Error(`Video upload failed: ${videoResult.error.message}`);
 
       const landmarkBlob = new Blob([JSON.stringify(landmarks)], { type: "application/json" });
-      const landmarkResult = await supabase.storage.from("MediaPipe landmarks").upload(landmarksPath, landmarkBlob, {
-        contentType: "application/json", upsert: false,
-      });
+      setSaveStage("Uploading landmarks directly to Supabase...");
+      const landmarkResult = await withTimeout(
+        supabase.storage.from("MediaPipe landmarks").upload(landmarksPath, landmarkBlob, {
+          contentType: "application/json", upsert: false,
+        }),
+        "Uploading the landmarks to Supabase",
+        120_000,
+      );
       if (landmarkResult.error) throw new Error(`Landmark upload failed: ${landmarkResult.error.message}`);
 
-      const rowResult = await supabase.from("ASL recordings").insert({
-        video_path: videoPath,
-        sentence: sentenceRef.current,
-        user_id: user.id,
-        mediapipe_landmarks_path: landmarksPath,
-      });
+      setSaveStage("Saving the recording details...");
+      const rowResult = await withTimeout(
+        supabase.from("ASL recordings").insert({
+          video_path: videoPath,
+          sentence: sentenceRef.current,
+          user_id: user.id,
+          mediapipe_landmarks_path: landmarksPath,
+        }),
+        "Saving the recording row in Supabase",
+        30_000,
+      );
       if (rowResult.error) throw new Error(`Recording row could not be created: ${rowResult.error.message}`);
 
       discardClip();
       chooseAnother();
       setMessage("Recording saved. Thank you for contributing!");
     } catch (cause) {
-      if (videoPath) await supabase.storage.from("ASL videos").remove([videoPath]);
-      if (landmarksPath) await supabase.storage.from("MediaPipe landmarks").remove([landmarksPath]);
+      if (videoPath) void supabase.storage.from("ASL videos").remove([videoPath]).catch(() => undefined);
+      if (landmarksPath) void supabase.storage.from("MediaPipe landmarks").remove([landmarksPath]).catch(() => undefined);
       setError(cause instanceof Error ? cause.message : "The recording could not be saved.");
     } finally {
       setBusy(false);
@@ -300,7 +350,7 @@ export function RecordingApp({ sentences }: { sentences: string[] }) {
       </div>
 
       {recording && <p role="status" className="text-sm font-medium text-rose-700">Recording in progress. Stop when you finish signing.</p>}
-      {busy && <div role="status" className="text-sm text-slate-700">Extracting landmarks and saving... {progress}%</div>}
+      {busy && <div role="status" className="text-sm text-slate-700">{saveStage} {saveStage.startsWith("Extracting") ? `${progress}%` : ""}</div>}
       {message && <p role="status" className="rounded-lg bg-emerald-50 p-4 text-emerald-900">{message}</p>}
       {error && <p role="alert" className="rounded-lg bg-rose-50 p-4 text-rose-800">{error}</p>}
     </section>
