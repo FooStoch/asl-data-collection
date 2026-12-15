@@ -14,13 +14,10 @@ type LandmarkFrame = {
 const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/holistic_landmarker/holistic_landmarker/float16/1/holistic_landmarker.task";
 const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0/wasm";
 
-function pack(points?: Point[][]): Point[] | null {
-  const first = points?.[0];
-  return first?.map(({ x, y, z, visibility }) => ({
-    x: Number(x.toFixed(5)), y: Number(y.toFixed(5)), z: Number(z.toFixed(5)),
-    ...(visibility === undefined ? {} : { visibility: Number(visibility.toFixed(5)) }),
-  })) ?? null;
-}
+type WorkerResponse =
+  | { id: number; type: "ready" }
+  | { id: number; type: "frame"; frame: LandmarkFrame }
+  | { id: number; type: "error"; message: string };
 
 function once(target: HTMLMediaElement, event: "loadedmetadata" | "loadeddata" | "seeked") {
   return new Promise<void>((resolve, reject) => {
@@ -58,22 +55,20 @@ async function extractLandmarks(
   onProgress: (value: number) => void,
   onStage: (value: string) => void,
 ) {
-  onStage("Loading MediaPipe runtime...");
-  const { FilesetResolver, HolisticLandmarker } = await import("@mediapipe/tasks-vision");
-  const vision = await withTimeout(FilesetResolver.forVisionTasks(WASM_URL), "Loading the MediaPipe WebAssembly files");
-  onStage("Loading the landmark model...");
-  const landmarker = await withTimeout(HolisticLandmarker.createFromOptions(vision, {
-    baseOptions: { modelAssetPath: MODEL_URL },
-    runningMode: "VIDEO",
-    minPoseDetectionConfidence: 0.5,
-  }), "Loading the MediaPipe landmark model");
-
+  let nextRequestId = 0;
+  const worker = new Worker(new URL("./mediapipe.worker.ts", import.meta.url), { type: "module" });
   const video = document.createElement("video");
   const url = URL.createObjectURL(blob);
   video.muted = true;
   video.preload = "auto";
   video.src = url;
   try {
+    onStage("Loading MediaPipe runtime and landmark model...");
+    const ready = await withTimeout(workerRequest(worker, ++nextRequestId, {
+      type: "init", wasmUrl: WASM_URL, modelUrl: MODEL_URL,
+    }), "Loading the MediaPipe runtime and landmark model");
+    if (ready.type !== "ready") throw new Error("MediaPipe did not finish initializing.");
+
     onStage("Reading the recorded video...");
     const metadata = once(video, "loadedmetadata");
     video.load();
@@ -87,22 +82,21 @@ async function extractLandmarks(
     const frames: LandmarkFrame[] = [];
     onStage("Extracting pose and hand landmarks...");
     for (let index = 0; index < count; index += 1) {
+      onStage(`Extracting pose and hand landmarks: frame ${index + 1} of ${count}...`);
       const seconds = Math.min(index * interval, Math.max(0, duration - 0.01));
       if (seconds > 0) {
         const seeked = once(video, "seeked");
         video.currentTime = seconds;
         await seeked;
       }
-      const result = await withTimeout(
-        Promise.resolve().then(() => landmarker.detectForVideo(video, Math.max(1, Math.round(seconds * 1000)))),
-        "MediaPipe frame processing",
-      );
-      frames.push({
-        timestamp_seconds: Number(seconds.toFixed(3)),
-        pose: pack(result.poseLandmarks),
-        left_hand: pack(result.leftHandLandmarks),
-        right_hand: pack(result.rightHandLandmarks),
-      });
+      const bitmap = await createImageBitmap(video);
+      const frame = await withTimeout(workerRequest(worker, ++nextRequestId, {
+        type: "detect",
+        timestampMs: Math.max(1, Math.round(seconds * 1000)),
+        bitmap,
+      }, [bitmap]), "MediaPipe frame processing");
+      if (frame.type !== "frame") throw new Error("MediaPipe did not return landmarks for a video frame.");
+      frames.push({ ...frame.frame, timestamp_seconds: Number(seconds.toFixed(3)) });
       onProgress(Math.round(((index + 1) / count) * 100));
     }
     return {
@@ -113,11 +107,38 @@ async function extractLandmarks(
       frames,
     };
   } finally {
-    landmarker.close();
+    worker.terminate();
     video.removeAttribute("src");
     video.load();
     URL.revokeObjectURL(url);
   }
+}
+
+function workerRequest(
+  worker: Worker,
+  id: number,
+  payload: Record<string, unknown>,
+  transfer: Transferable[] = [],
+): Promise<WorkerResponse> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      worker.removeEventListener("message", onMessage);
+      worker.removeEventListener("error", onError);
+    };
+    const onMessage = (event: MessageEvent<WorkerResponse>) => {
+      if (event.data.id !== id) return;
+      cleanup();
+      if (event.data.type === "error") reject(new Error(event.data.message));
+      else resolve(event.data);
+    };
+    const onError = (event: ErrorEvent) => {
+      cleanup();
+      reject(new Error(event.message || "The MediaPipe worker failed."));
+    };
+    worker.addEventListener("message", onMessage);
+    worker.addEventListener("error", onError);
+    worker.postMessage({ id, ...payload }, transfer);
+  });
 }
 
 export function RecordingApp({ sentences }: { sentences: string[] }) {
