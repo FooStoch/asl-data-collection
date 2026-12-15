@@ -22,7 +22,7 @@ function pack(points?: Point[][]): Point[] | null {
   })) ?? null;
 }
 
-function once(target: HTMLMediaElement, event: "loadedmetadata" | "seeked") {
+function once(target: HTMLMediaElement, event: "loadedmetadata" | "loadeddata" | "seeked") {
   return new Promise<void>((resolve, reject) => {
     const cleanup = () => {
       target.removeEventListener(event, onSuccess);
@@ -42,7 +42,6 @@ async function extractLandmarks(blob: Blob, onProgress: (value: number) => void)
     baseOptions: { modelAssetPath: MODEL_URL },
     runningMode: "VIDEO",
     minPoseDetectionConfidence: 0.5,
-    minHandDetectionConfidence: 0.5,
     minTrackingConfidence: 0.5,
   });
 
