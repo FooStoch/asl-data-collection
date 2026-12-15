@@ -1,12 +1,9 @@
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/server";
 import { redirect } from "next/navigation";
+import { Suspense } from "react";
 
-export default async function Home() {
-  const supabase = await createClient();
-  const { data } = await supabase.auth.getClaims();
-  if (data?.claims) redirect("/protected");
-
+function SignedOutHome() {
   return (
     <main className="flex min-h-screen flex-col items-center justify-center gap-8 bg-slate-50 px-6 text-center">
       <h1 className="max-w-4xl text-4xl font-bold leading-tight tracking-tight text-slate-900 sm:text-6xl">
@@ -17,5 +14,21 @@ export default async function Home() {
         <Link className="rounded-md border border-slate-300 bg-white px-5 py-3 font-medium text-slate-900 hover:bg-slate-100" href="/auth/sign-up">Create an account</Link>
       </div>
     </main>
+  );
+}
+
+async function HomeContent() {
+  const supabase = await createClient();
+  const { data } = await supabase.auth.getClaims();
+  if (data?.claims) redirect("/protected");
+
+  return <SignedOutHome />;
+}
+
+export default function Home() {
+  return (
+    <Suspense fallback={<SignedOutHome />}>
+      <HomeContent />
+    </Suspense>
   );
 }
