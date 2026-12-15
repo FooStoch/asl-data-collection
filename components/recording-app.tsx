@@ -42,7 +42,6 @@ async function extractLandmarks(blob: Blob, onProgress: (value: number) => void)
     baseOptions: { modelAssetPath: MODEL_URL },
     runningMode: "VIDEO",
     minPoseDetectionConfidence: 0.5,
-    minTrackingConfidence: 0.5,
   });
 
   const video = document.createElement("video");
