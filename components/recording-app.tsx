@@ -86,7 +86,8 @@ async function extractLandmarks(
     if (!Number.isFinite(duration) || duration <= 0) {
       throw new Error("Could not determine the recording length. Please record another clip.");
     }
-    const interval = 0.1;
+    const samplingRateHz = 30;
+    const interval = 1 / samplingRateHz;
     const count = Math.max(1, Math.ceil(duration / interval));
     const lastFrameTime = Math.max(0, duration - 0.05);
     const frames: LandmarkFrame[] = [];
@@ -99,19 +100,26 @@ async function extractLandmarks(
         video.currentTime = seconds;
         await seeked;
       }
-      const bitmap = await createImageBitmap(video);
+      // Match the Streamlit pipeline's 960px maximum while keeping landmarks normalized.
+      const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
+      const bitmap = await createImageBitmap(video, {
+        resizeWidth: Math.round(video.videoWidth * scale),
+        resizeHeight: Math.round(video.videoHeight * scale),
+        resizeQuality: "high",
+      });
       const frame = await withTimeout(workerRequest(worker, ++nextRequestId, {
         type: "detect",
         timestampMs: Math.max(1, Math.round(seconds * 1000)),
         bitmap,
       }, [bitmap]), "MediaPipe frame processing");
       if (frame.type !== "frame") throw new Error("MediaPipe did not return landmarks for a video frame.");
-      frames.push({ ...frame.frame, timestamp_seconds: Number(seconds.toFixed(3)) });
+      frames.push({ ...frame.frame, timestamp_seconds: Number(seconds.toFixed(6)) });
       onProgress(Math.round(((index + 1) / count) * 100));
     }
     return {
       format: "mediapipe-holistic-landmarks-json",
       model: "MediaPipe Holistic Landmarker",
+      sampling_rate_hz: samplingRateHz,
       sampling_interval_seconds: interval,
       coordinate_note: "Pose and hand coordinates are normalized to the video frame; z is relative depth.",
       frames,

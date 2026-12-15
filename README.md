@@ -17,4 +17,4 @@ npm install
 npm run dev
 ```
 
-Use a modern browser and allow camera access. MediaPipe's WebAssembly files and holistic model are loaded from their public CDNs when the user saves a clip. The app samples the video every 0.1 seconds and uploads landmarks as JSON (`.json`) containing timestamped pose, left-hand, and right-hand coordinates. Video and landmark objects are stored under `<user-id>/<recording-id>.<extension>` in their respective buckets.
+Use a modern browser and allow camera access. MediaPipe's WebAssembly files and holistic model are loaded from their public CDNs when the user saves a clip. The app samples the video at 30 frames per second, resizes inference frames to a maximum 960px dimension, and uploads landmarks as JSON (`.json`) containing timestamped pose, left-hand, and right-hand coordinates. Video and landmark objects are stored under `<user-id>/<recording-id>.<extension>` in their respective buckets.
