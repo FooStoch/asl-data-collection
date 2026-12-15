@@ -52,6 +52,7 @@ function withTimeout<T>(promise: PromiseLike<T>, step: string, milliseconds = 90
 
 async function extractLandmarks(
   blob: Blob,
+  recordedDurationSeconds: number,
   onProgress: (value: number) => void,
   onStage: (value: string) => void,
 ) {
@@ -76,14 +77,23 @@ async function extractLandmarks(
     if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
       await once(video, "loadeddata");
     }
-    const duration = video.duration;
+    // MediaRecorder WebM clips may report Infinity because they lack duration metadata.
+    // Use the elapsed recording time captured by this app in that case.
+    const mediaDuration = video.duration;
+    const duration = Number.isFinite(mediaDuration) && mediaDuration > 0
+      ? mediaDuration
+      : recordedDurationSeconds;
+    if (!Number.isFinite(duration) || duration <= 0) {
+      throw new Error("Could not determine the recording length. Please record another clip.");
+    }
     const interval = 0.1;
     const count = Math.max(1, Math.ceil(duration / interval));
+    const lastFrameTime = Math.max(0, duration - 0.05);
     const frames: LandmarkFrame[] = [];
     onStage("Extracting pose and hand landmarks...");
     for (let index = 0; index < count; index += 1) {
       onStage(`Extracting pose and hand landmarks: frame ${index + 1} of ${count}...`);
-      const seconds = Math.min(index * interval, Math.max(0, duration - 0.01));
+      const seconds = Math.min(index * interval, lastFrameTime);
       if (seconds > 0) {
         const seeked = once(video, "seeked");
         video.currentTime = seconds;
@@ -146,6 +156,7 @@ export function RecordingApp({ sentences }: { sentences: string[] }) {
   const [cameraOn, setCameraOn] = useState(false);
   const [recording, setRecording] = useState(false);
   const [clip, setClip] = useState<Blob | null>(null);
+  const [clipDurationSeconds, setClipDurationSeconds] = useState(0);
   const [clipUrl, setClipUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -156,6 +167,7 @@ export function RecordingApp({ sentences }: { sentences: string[] }) {
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  const recordingStartedAtRef = useRef<number | null>(null);
   const sentenceRef = useRef("");
 
   useEffect(() => {
@@ -221,6 +233,9 @@ export function RecordingApp({ sentences }: { sentences: string[] }) {
     };
     recorder.onstop = () => {
       const blob = new Blob(chunksRef.current, { type: mimeType });
+      const startedAt = recordingStartedAtRef.current;
+      const elapsedSeconds = startedAt === null ? 0 : (performance.now() - startedAt) / 1000;
+      setClipDurationSeconds(elapsedSeconds);
       setRecording(false);
       if (blob.size === 0) {
         setError("No video was captured. Please try recording again.");
@@ -229,8 +244,10 @@ export function RecordingApp({ sentences }: { sentences: string[] }) {
       setClip(blob);
       setClipUrl(URL.createObjectURL(blob));
     };
+    recordingStartedAtRef.current = performance.now();
     recorder.start(500);
     setClip(null);
+    setClipDurationSeconds(0);
     setClipUrl(null);
     setRecording(true);
   }
@@ -241,6 +258,7 @@ export function RecordingApp({ sentences }: { sentences: string[] }) {
 
   function discardClip() {
     setClip(null);
+    setClipDurationSeconds(0);
     setClipUrl(null);
     setMessage(null);
     setError(null);
@@ -256,7 +274,7 @@ export function RecordingApp({ sentences }: { sentences: string[] }) {
     const supabase = createClient();
     try {
       setProgress(0);
-      const landmarks = await extractLandmarks(clip, setProgress, setSaveStage);
+      const landmarks = await extractLandmarks(clip, clipDurationSeconds, setProgress, setSaveStage);
       setSaveStage("Checking your Supabase session...");
       const { data: { user }, error: userError } = await withTimeout(
         supabase.auth.getUser(),
