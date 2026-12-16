@@ -88,13 +88,19 @@ async function extractLandmarks(
     }
     const samplingRateHz = 30;
     const interval = 1 / samplingRateHz;
-    const count = Math.max(1, Math.ceil(duration / interval));
     const lastFrameTime = Math.max(0, duration - 0.05);
+    // Select only timestamps that fall before the end guard. Clamping the final
+    // samples to lastFrameTime can move a timestamp backwards near clip endings.
+    const count = Math.max(1, Math.floor(lastFrameTime / interval) + 1);
     const frames: LandmarkFrame[] = [];
+    let lastTimestampMs = 0;
     onStage("Extracting pose and hand landmarks...");
     for (let index = 0; index < count; index += 1) {
       onStage(`Extracting pose and hand landmarks: frame ${index + 1} of ${count}...`);
-      const seconds = Math.min(index * interval, lastFrameTime);
+      const seconds = index * interval;
+      // MediaPipe requires strictly increasing millisecond timestamps.
+      const timestampMs = Math.max(lastTimestampMs + 1, Math.round(seconds * 1000), 1);
+      lastTimestampMs = timestampMs;
       if (seconds > 0) {
         const seeked = once(video, "seeked");
         video.currentTime = seconds;
@@ -109,11 +115,11 @@ async function extractLandmarks(
       });
       const frame = await withTimeout(workerRequest(worker, ++nextRequestId, {
         type: "detect",
-        timestampMs: Math.max(1, Math.round(seconds * 1000)),
+        timestampMs,
         bitmap,
       }, [bitmap]), "MediaPipe frame processing");
       if (frame.type !== "frame") throw new Error("MediaPipe did not return landmarks for a video frame.");
-      frames.push({ ...frame.frame, timestamp_seconds: Number(seconds.toFixed(6)) });
+      frames.push({ ...frame.frame, timestamp_seconds: Number((timestampMs / 1000).toFixed(6)) });
       onProgress(Math.round(((index + 1) / count) * 100));
     }
     return {
